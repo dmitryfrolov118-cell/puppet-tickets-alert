@@ -2,8 +2,8 @@ name: Check puppet theatre afisha
 
 on:
   schedule:
-    # каждые 5 минут со сдвигом на :02 — в :00 у GitHub пик нагрузки
-    - cron: "2-59/5 * * * *"
+    # каждые 5 минут со сдвигом на :02 — в :00 у GitHub пик нагрузки (явный список минут)
+    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"
   workflow_dispatch:
 
 permissions:
