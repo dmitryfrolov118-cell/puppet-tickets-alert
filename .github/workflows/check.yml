@@ -1,0 +1,44 @@
+name: Check puppet theatre afisha
+
+on:
+  schedule:
+    # каждые 5 минут со сдвигом на :02 — в :00 у GitHub пик нагрузки
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: puppet-afisha-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check afisha
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 check.py
+
+      - name: Commit seen.json
+        if: always()
+        run: |
+          if [ ! -f seen.json ]; then
+            echo "seen.json не создан"
+            exit 0
+          fi
+          if [ -z "$(git status --porcelain -- seen.json)" ]; then
+            echo "seen.json не изменился"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add seen.json
+          git commit -m "Update seen.json"
+          git push || { git pull --rebase && git push; }
