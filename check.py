@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Монитор афиши Белорусского государственного театра кукол.
 
-Скачивает https://puppet-minsk.by/bilety/afisha, сравнивает с состоянием
+Скачивает https://puppet-minsk.by/afisha, сравнивает с состоянием
 в seen.json и шлёт в Telegram сообщения о новых месяцах и новых спектаклях.
 Только стандартная библиотека Python 3.
 
@@ -26,10 +26,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_AFISHA_URL = "https://puppet-minsk.by/bilety/afisha"
+# 20.12.2026 афиша переехала с /bilety/afisha (теперь 404) на /afisha.
+DEFAULT_AFISHA_URL = "https://puppet-minsk.by/afisha"
 # Ссылки в сообщениях всегда ведут на настоящую афишу, даже если AFISHA_URL
 # переопределён для тестов.
-PUBLIC_URL = "https://puppet-minsk.by/bilety/afisha"
+PUBLIC_URL = "https://puppet-minsk.by/afisha"
 TELEGRAM_API = "https://api.telegram.org"
 
 USER_AGENT = (
@@ -52,7 +53,14 @@ MONTH_NAMES = {
 # Кнопка месяца: <a href="#item_mounth-2027-01" ... data-m="2027-01">Январь</a>
 MONTH_BTN_RE = re.compile(
     r"<[a-z]+\b[^>]*?\bdata-m\s*=\s*[\"'](\d{4}-\d{2})[\"'][^>]*>([^<]*)<", re.I)
-# Контейнер месяца: <div class="afisha_listcontainer" id="item_mounth-2027-01">
+# Вёрстка с 20.12.2026 — карточка на каждый показ:
+#   <div class="afisha_item item_mounth-2027-01">
+#     <p class="afisha-day">31 Января, Вс</p><p class="afisha-time">14:00</p>
+#     <p class="afisha-title">Проданный смех</p> ... </div>
+DIV_CLASS_RE = re.compile(r"<div\b[^>]*?\bclass\s*=\s*([\"'])(.*?)\1[^>]*>", re.I | re.S)
+MONTH_CLASS_RE = re.compile(r"^item_mou?nth-(\d{4}-\d{2})$", re.I)
+# Старая вёрстка (до 20.12.2026) — таблица со ссылками на tce.by:
+# контейнер месяца <div class="afisha_listcontainer" id="item_mounth-2027-01">
 # (опечатка mounth — как на сайте; если её исправят, month тоже подойдёт)
 CONTAINER_RE = re.compile(r"\bid\s*=\s*[\"']item_mou?nth-(\d{4}-\d{2})[\"']", re.I)
 ROW_SPLIT_RE = re.compile(r"<tr\b", re.I)
@@ -174,11 +182,63 @@ def parse_afisha(page):
         if valid_month(ym):
             names.setdefault(ym, text_of(m.group(2)))
 
+    shows = parse_cards(page) or parse_table(page)
+    for s in shows.values():
+        names.setdefault(s["month"], "")
+    return names, shows
+
+
+def p_text(fragment, cls):
+    """Текст первого <p class="… cls …"> во фрагменте."""
+    m = re.search(
+        r"<p\b[^>]*?\bclass\s*=\s*[\"'](?:[^\"']*\s)?%s(?:\s[^\"']*)?[\"'][^>]*>(.*?)</p\s*>"
+        % re.escape(cls), fragment, re.I | re.S)
+    return text_of(m.group(1)) if m else ""
+
+
+def parse_cards(page):
+    """Вёрстка с 20.12.2026: карточки <div class="afisha_item item_mounth-YYYY-MM">.
+
+    Ссылок на tce.by в афише больше нет, поэтому id показа — «дата время|название».
+    """
+    items = []
+    for m in DIV_CLASS_RE.finditer(page):
+        classes = m.group(2).split()
+        if "afisha_item" not in classes:
+            continue
+        for c in classes:
+            mm = MONTH_CLASS_RE.match(c)
+            if mm and valid_month(mm.group(1)):
+                items.append((m, mm.group(1)))
+                break
+    shows = {}
+    for idx, (m, ym) in enumerate(items):
+        end = items[idx + 1][0].start() if idx + 1 < len(items) else len(page)
+        block = page[m.end():end]
+        title = p_text(block, "afisha-title")
+        day_text = p_text(block, "afisha-day")      # «31 Января, Вс»
+        time_text = p_text(block, "afisha-time")    # «14:00»
+        dm = re.search(r"\d{1,2}", day_text)
+        tm = re.search(r"(\d{1,2}):(\d{2})", time_text)
+        if dm and 1 <= int(dm.group()) <= 31:
+            date = "%s-%02d" % (ym, int(dm.group()))
+            if tm:
+                date += " %02d:%s" % (int(tm.group(1)), tm.group(2))
+        else:
+            date = " ".join(x for x in (day_text, time_text) if x)
+        if not title and not date:
+            continue
+        title = title or "(без названия)"
+        shows["%s|%s" % (date, title)] = {"date": date, "title": title, "month": ym}
+    return shows
+
+
+def parse_table(page):
+    """Вёрстка до 20.12.2026: таблицы со ссылками tce.by (id показа — data=NNNN)."""
     containers = [c for c in CONTAINER_RE.finditer(page) if valid_month(c.group(1))]
     shows = {}
     for idx, cont in enumerate(containers):
         ym = cont.group(1)
-        names.setdefault(ym, "")
         end = containers[idx + 1].start() if idx + 1 < len(containers) else len(page)
         segment = page[cont.end():end]
         table_end = TABLE_END_RE.search(segment)
@@ -199,7 +259,7 @@ def parse_afisha(page):
             dm = DATE_RE.search(before) or DATE_RE.search(text_of(row))
             date = iso_date(dm) if dm else before
             shows[sid] = {"date": date, "title": title, "month": ym}
-    return names, shows
+    return shows
 
 
 def month_label(ym, names):
@@ -222,7 +282,7 @@ def show_line(show):
 
 
 def sorted_ids(shows, ids):
-    return sorted(ids, key=lambda sid: (shows[sid]["date"], shows[sid]["title"], int(sid)))
+    return sorted(ids, key=lambda sid: (shows[sid]["date"], shows[sid]["title"], sid))
 
 
 # ---------------------------------------------------------------- состояние
@@ -247,7 +307,7 @@ def load_state(path):
         if not isinstance(shows, dict):
             raise ValueError("shows должен быть объектом")
         for sid, s in shows.items():
-            if str(sid).isdigit() and isinstance(s, dict):
+            if isinstance(s, dict):
                 state["shows"][str(sid)] = {
                     "date": str(s.get("date", "")),
                     "title": str(s.get("title", "")),
@@ -412,6 +472,15 @@ def handle_success(state, names, shows, tg, note):
     known_months = set(state["months"])
     new_months = [ym for ym in page_months if ym not in known_months]
 
+    # Сайт сменил вёрстку, и id показов теперь другого вида (data=NNNN из
+    # tce.by против «дата|название»). Старые id с новыми не сравнить, поэтому
+    # показы уже известных месяцев принимаем молча; новые месяцы — как обычно.
+    def id_kinds(ids):
+        return {sid.isdigit() for sid in ids}
+    if state["shows"] and id_kinds(state["shows"]) != id_kinds(shows):
+        log("Формат id показов сменился: показы известных месяцев принимаю без алерта")
+        state["shows"] = {sid: dict(s) for sid, s in shows.items() if s["month"] in known_months}
+
     # Пропавшее (прошедшие даты, отмены) убираем молча; у известных показов
     # молча обновляем дату/название, если они поменялись.
     removed_months = sorted(known_months - set(page_months))
@@ -425,9 +494,9 @@ def handle_success(state, names, shows, tg, note):
     for ym in new_months:
         ids = sorted_ids(shows, [sid for sid, s in shows.items() if s["month"] == ym])
         text = (
-            "🎟 Появились билеты: %s — %s\n\n%s\n\n%s#item_mounth-%s" % (
+            "🎟 Появились билеты: %s — %s\n\n%s\n\n%s" % (
                 month_label(ym, names), plural_shows(len(ids)),
-                "\n".join(show_line(shows[sid]) for sid in ids), PUBLIC_URL, ym)
+                "\n".join(show_line(shows[sid]) for sid in ids), PUBLIC_URL)
         )
         if tg.send(text):
             state["months"] = sorted(set(state["months"]) | {ym})
@@ -477,7 +546,7 @@ def main():
         if not names:
             raise PageError("на странице не найдено ни одного месяца (кнопки data-m / блоки item_mounth-…)")
         if not shows:
-            raise PageError("на странице не найдено ни одного спектакля (строки таблиц со ссылкой data=…)")
+            raise PageError("на странице не найдено ни одного спектакля (карточки afisha_item / строки таблиц со ссылкой data=…)")
     except Exception as exc:
         reason = str(exc) if isinstance(exc, PageError) else describe(exc)
         handle_failure(state, redact(reason), tg)
